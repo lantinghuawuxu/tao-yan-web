@@ -483,14 +483,37 @@ function rebuildCarveMask(
 }
 
 
+// 纹样图与提线结果的模块级缓存。
+//
+// 为什么必须缓存：点「重置 3D 刻面」会把整个 R3F 根重建一次，
+// 而原来「Image 的 onload 回调 → setPatternImg」恰好落在根被拆掉的那一瞬，
+// 状态更新被直接丢弃 —— 描稿就整片消失（实测连点 5 次丢 3 次）。
+// 缓存之后，重建时在首次渲染就能同步拿到图与提线结果，
+// 顺带省掉每次重置重跑一遍 1024 黑帽（约 300ms 主线程阻塞）。
+const patternImageCache = new Map<string, HTMLImageElement>()
+const strokeCache = new Map<string, ReturnType<typeof planStrokes>>()
+// 一份提线结果 = 1024² 画布 + 1M 的 Float32 场 ≈ 8MB。
+// 缩放滑块有 15 档 × 4 种纹样，不封顶会吃到几百 MB。
+// 只留最近用的 5 份：正常操作（当前纹样 + 前后一两档）永远命中。
+const STROKE_CACHE_LIMIT = 5
+
+function rememberStroke(key: string, value: NonNullable<ReturnType<typeof planStrokes>>) {
+  strokeCache.set(key, value)
+  while (strokeCache.size > STROKE_CACHE_LIMIT) {
+    const oldest = strokeCache.keys().next().value
+    if (oldest === undefined) break
+    strokeCache.delete(oldest)
+  }
+}
+
 function CarveSurface({
   tool,
   brushSize,
   pattern,
   orbit,
-  patternScale,
   showGuide,
   stone,
+  stroke,
   onUndoReady,
   onProgress,
 }: {
@@ -498,9 +521,9 @@ function CarveSurface({
   brushSize: number
   pattern: InkstonePattern
   orbit: boolean
-  patternScale: number
   showGuide: boolean
   stone: StoneVariant
+  stroke: ReturnType<typeof planStrokes>
   onUndoReady?: (undo: () => void) => void
   onProgress?: (ratio: number) => void
 }) {
@@ -511,21 +534,8 @@ function CarveSurface({
     return canvas
   }, [])
 
-  // 纹样浮雕高度图（真实照片构图，反相后黑=凸白=凹）
-  const [patternImg, setPatternImg] = useState<HTMLImageElement | null>(null)
-
-  useEffect(() => {
-    let cancelled = false
-    const img = new Image()
-    img.onload = () => {
-      if (!cancelled) setPatternImg(img)
-    }
-    img.src = PATTERN_HEIGHT_SRC[pattern]
-    return () => {
-      cancelled = true
-      img.onload = null
-    }
-  }, [pattern])
+  // 纹样浮雕高度图：从外层的 Carve3D 传进来（那里负责加载与提线，
+  // 是普通 React 层，重建 Canvas 不会把它的状态更新丢掉）
 
   const heightTexture = useMemo(() => {
     const texture = new THREE.CanvasTexture(heightCanvas)
@@ -574,25 +584,17 @@ function CarveSurface({
     return texture
   }, [carveMaskCanvas])
 
-  // 描稿强度图（1024 画布 + 强度场），浮雕与描稿共用同一份。
-  // 这里一次性算完：暗线提取、加粗、柔边都在 planStrokes 里，
-  // 不再有「320 提线 → 放大到 1024」那一层 —— 台阶与锯齿就是那一层来的。
-  const strokeCanvas = useMemo(
-    () => (patternImg ? planStrokes(patternImg, patternScale) : null),
-    [patternImg, patternScale],
-  )
-
-  // 描稿画布必须是可写的一份拷贝：刻过的位置要涂掉。
-  // 砚池是盛水的深坑，不该在里面描稿，也不该刻——
-  // 在描稿图上按池子轮廓挖掉，用户就不会看见「池子里也画了线」而想往里下刀。
+  // 描稿强度图由外层算好传进来；这里只做「可写拷贝 + 挖掉砚池」。
+  // 不再在这里加载图片、不再在这里跑 planStrokes —— 那两件事一旦发生在
+  // R3F 根重建的窗口里，状态就会丢，重置后描稿消失。
   const guide = useMemo(() => {
-    if (!strokeCanvas) return null
+    if (!stroke) return null
     const canvas = document.createElement('canvas')
     canvas.width = CANVAS_SIZE
     canvas.height = CANVAS_SIZE
     const context = canvas.getContext('2d')
     if (!context) return null
-    context.drawImage(strokeCanvas.canvas, 0, 0)
+    context.drawImage(stroke.canvas, 0, 0)
     context.save()
     context.setTransform(
       CANVAS_SIZE / GUIDE_WIDTH,
@@ -625,7 +627,7 @@ function CarveSurface({
     texture.anisotropy = 8
     texture.needsUpdate = true
     return { texture, canvas }
-  }, [strokeCanvas, stone])
+  }, [stroke, stone])
 
   useEffect(() => () => guide?.texture.dispose(), [guide])
 
@@ -641,6 +643,11 @@ function CarveSurface({
     host.__carveSound = carveSound
     host.__scene = scene
     host.__camera = camera
+    host.__patState = {
+      pattern,
+      hasStroke: !!stroke,
+      hasGuide: !!guide,
+    }
   })
 
   const maskScratch = useMemo(() => {
@@ -719,8 +726,8 @@ function CarveSurface({
     context.fillRect(0, 0, CANVAS_SIZE, CANVAS_SIZE)
 
     // 2. 纹样浅痕；图未就绪时保持纯石面，绝不回退成程序化线条
-    if (strokeCanvas) {
-      compositePatternRelief(context, strokeCanvas)
+    if (stroke) {
+      compositePatternRelief(context, stroke)
     }
 
     // 3. 砚池深坑（白=凹）：用柔边径向渐变，让池壁自然过渡，
@@ -760,7 +767,7 @@ function CarveSurface({
     carveMaskTextureRef.current.needsUpdate = true
     applyDisplacement(heightCanvas, maskScratch, geometry)
   }, [
-    strokeCanvas,
+    stroke,
     maskScratch,
     pattern,
     stone,
@@ -1419,6 +1426,43 @@ export function Carve3D({
   onUndoReady?: (undo: () => void) => void
   onProgress?: (ratio: number) => void
 }) {
+  // 纹样图加载与提线放在这一层（普通 React，不在 R3F 根里）。
+  // 「重置 3D 刻面」只重建 Canvas 内部，这里的 state 不受影响；
+  // 真整页重置时也能从模块缓存里同步命中，不会出现「重置后描稿没了」。
+  const [patternImg, setPatternImg] = useState<HTMLImageElement | null>(
+    () => patternImageCache.get(PATTERN_HEIGHT_SRC[pattern]) ?? null,
+  )
+
+  useEffect(() => {
+    const src = PATTERN_HEIGHT_SRC[pattern]
+    const cached = patternImageCache.get(src)
+    if (cached) {
+      setPatternImg(cached)
+      return
+    }
+    let cancelled = false
+    const img = new Image()
+    img.onload = () => {
+      patternImageCache.set(src, img)
+      if (!cancelled) setPatternImg(img)
+    }
+    img.src = src
+    return () => {
+      cancelled = true
+      img.onload = null
+    }
+  }, [pattern])
+
+  const stroke = useMemo(() => {
+    if (!patternImg) return null
+    const key = `${pattern}@${patternScale}`
+    const cached = strokeCache.get(key)
+    if (cached !== undefined) return cached
+    const result = planStrokes(patternImg, patternScale)
+    if (result) rememberStroke(key, result)
+    return result
+  }, [patternImg, pattern, patternScale])
+
   return (
     <Canvas
       dpr={[1, 2]}
@@ -1467,9 +1511,9 @@ export function Carve3D({
         brushSize={brushSize}
         pattern={pattern}
         orbit={orbit}
-        patternScale={patternScale}
         showGuide={showGuide}
         stone={stone}
+        stroke={stroke}
         onUndoReady={onUndoReady}
         onProgress={onProgress}
       />
