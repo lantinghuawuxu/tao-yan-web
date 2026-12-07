@@ -1,0 +1,86 @@
+# 协作说明
+
+仓库：https://github.com/lantinghuawuxu/tao-yan-web
+线上：https://lantinghuawuxu.github.io/tao-yan-web/
+
+## 你的权限
+
+你是 **write** 协作者：可以推分支、开 PR、改代码，不能改仓库设置。
+
+**不要直接推 main。** `main` 一旦有提交就会自动构建并部署到线上，
+构建失败等于把线上打挂。所有改动走分支 + PR。
+
+## 第一次配置
+
+```bash
+git clone https://github.com/lantinghuawuxu/tao-yan-web.git
+cd tao-yan-web
+npm ci
+npm run dev
+```
+
+推送凭据二选一：
+
+- 装了 GitHub CLI：`gh auth login`，选 HTTPS + 浏览器登录
+- 没装：用 GitHub Desktop 打开这个目录登录
+
+本机对 GitHub HTTPS 有 TLS 干扰的话，改走 SSH over 443：
+
+```
+# ~/.ssh/config
+Host github.com
+  HostName ssh.github.com
+  Port 443
+  User git
+```
+
+## 一次改动的标准流程
+
+```bash
+git switch main
+git pull
+git switch -c fix/一句话说明
+
+# 改代码……
+
+npm run build          # 必须过，这一步和 CI 跑的是同一件事
+git add -A
+git commit -m "改了什么、为什么"
+git push -u origin fix/一句话说明
+gh pr create --fill    # 或去网页开 PR
+```
+
+PR 上会自动跑 CI（`npm ci` → lint → build → 敏感文件检查）。
+**CI 红了我不会合**，先在本地复现修掉。
+
+## 提交前自查
+
+- `npm run build` 本地通过（含 tsc 类型检查、资源存在性检查、产物体积上限 21MB）
+- 没有提交 `dist/`、`node_modules/`、`docs/授权文件/`
+- 新增的 `public/` 资源用 `asset()` 包裹，路径写相对路径（GitHub Pages 是子路径托管）
+- 改了 3D 相关代码：先读 README 的「3D 雕刻的几条硬约定」，那几条都是踩过坑的
+
+## 关于 Codex
+
+**Codex 的 GitHub App 改不了这个仓库，不是权限不够，是归属问题。**
+
+App 的仓库授权按「仓库所属账号」走。仓库在 `lantinghuawuxu` 个人账号下，
+只有这个账号安装 App 并勾选仓库，Codex 云端才看得见它。你在自己账号装 Codex，
+仓库列表里不会出现 `tao-yan-web`——所以云端任务开不出 PR。
+
+正确用法是**本地跑 Codex**，它改本地文件，你正常 commit + push：
+
+```bash
+npm i -g @openai/codex
+cd tao-yan-web
+codex
+```
+
+或者用 IDE 里的 Codex 插件，同样是改本地工作区。
+
+## 改动边界
+
+- `src/components/Carve3D.tsx`：雕刻核心，改动风险最高，改完必须在真机上看一遍（桌面 + 手机各一次）
+- `src/components/inkstoneGeometry.ts`：几何参数会影响比例与取景，别单独调一个数就交
+- `tools/bake_stone.py`：石料调色只改这里，不要在运行时叠色（README 有说明）
+- `public/textures/`：体积敏感，新增贴图注意 `dist` 总量上限 21MB

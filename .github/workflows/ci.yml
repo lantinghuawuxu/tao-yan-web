@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Guard tracked sensitive files
+        run: |
+          fail=0
+          if git ls-files | grep -q '^docs/授权文件/'; then
+            echo "::error::禁止提交 docs/授权文件/（含真实签署文件，仓库是公开的）"
+            fail=1
+          fi
+          if git ls-files | grep -qE '^(dist|node_modules)/'; then
+            echo "::error::禁止提交 dist/ 或 node_modules/（构建产物不入库）"
+            fail=1
+          fi
+          exit $fail
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: Report bundle size
+        run: |
+          du -sh dist
+          find dist -name '*.js' -size +500k -printf '%s %p\n' | sort -rn | head -5 || true
