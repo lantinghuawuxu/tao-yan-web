@@ -4,9 +4,14 @@ import { Brush, Evaluator, SUBTRACTION } from 'three-bvh-csg'
 export type InkstoneShape = '随形' | '长方' | '椭圆' | '圆形' | '双池'
 export type InkstonePattern = 'lotus' | 'cloud' | 'wave' | 'meander'
 
-export const THICKNESS = 0.24
-export const POOL_FLOOR = -THICKNESS + 0.035
+// 尺寸参照 2026-11-29 实拍：洮砚长边 20~25cm、厚 4~5cm，约 1:5。
+// 原 0.24 对 2.6 的长边是 1:11，薄了近一半——照片里原石侧面比这厚得多。
+export const THICKNESS = 0.44
 export const BODY_TOP = 0.025
+// 池深与厚度解耦：真砚池深约 1.5cm，占长边 1:16。
+// 之前用 -THICKNESS + 0.035 让池底几乎贴到砚底，加厚后会把砚池挖穿。
+export const POOL_DEPTH = 0.16
+export const POOL_FLOOR = BODY_TOP - POOL_DEPTH
 const GROOVE_WIDTH = 0.022
 const GROOVE_HEIGHT = 0.034
 const evaluator = new Evaluator()

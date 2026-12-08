@@ -12,6 +12,7 @@ import {
   createGroovedBody,
   createShape,
   POOL_FLOOR,
+  THICKNESS,
   type InkstoneShape,
   type InkstonePattern,
 } from './inkstoneGeometry'
@@ -45,7 +46,8 @@ function InkstoneModel({
   }, [model])
 
   return (
-    <group position={[0, 0.05, 0]} rotation={[0.12, -0.4, 0.02]}>
+    // 砚底压在木座顶面(-0.24)：加厚后若仍按旧的 0.05 偏移，砚台会离座悬空
+    <group position={[0, THICKNESS - 0.24, 0]} rotation={[0.12, -0.4, 0.02]}>
       <mesh geometry={model.body} castShadow receiveShadow>
         <meshPhysicalMaterial
           map={stonePBR.map}
@@ -68,10 +70,14 @@ function InkstoneModel({
           rotation={[-Math.PI / 2, 0, 0]}
           receiveShadow
         >
+          {/* 池底用石料贴图而不是纯色：砚池本来就比砚面暗一档，
+              但纯色在池壁阴影里会读成「挖穿的黑洞」 */}
           <meshPhysicalMaterial
-            color="#1d2924"
-            roughness={0.55}
-            metalness={0.02}
+            map={stonePBR.map}
+            normalMap={stonePBR.normalMap}
+            color="#8a9a92"
+            roughness={0.92}
+            metalness={0}
             side={THREE.DoubleSide}
           />
         </mesh>
