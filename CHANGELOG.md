@@ -26,6 +26,17 @@
   无新分支、无 PR、无 fork。**协作者的改动没有到达 GitHub**
 - 本地与远端一致，无需合并
 
+### 协作者上传受阻的处理
+
+- 核查：`ZARD-syungen` 权限仍是 write（`push=true`），但自 11-23 加入以来仓库事件里
+  没有任何 push / 分支 / PR 记录——一次都没成功推送过
+- 判断：直推 `main` 被 12-07 加的分支保护拒绝（`protected branch` / `GH006`）
+- 处理：新建 `dev` 分支（不保护、不部署），改完直接 `git push origin dev` 即可
+- 新增 `.github/workflows/dev-pr.yml`：dev 收到推送时自动开 PR 到 main，
+  CI 自动跑，维护者审阅合并；dev 与 main 无差异时跳过
+- `CONTRIBUTING.md` 重写流程，并加「传不上去时对照报错」表：
+  受保护分支、密码认证已停用、登录错账号、网络不通、非快进
+
 ### 日志机制
 
 - 建 `CHANGELOG.md`（本文件），倒序记录，补上 10-17 以来的全部工作

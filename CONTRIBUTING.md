@@ -7,8 +7,10 @@
 
 你是 **write** 协作者：可以推分支、开 PR、改代码，不能改仓库设置。
 
-**不要直接推 main。** `main` 一旦有提交就会自动构建并部署到线上，
-构建失败等于把线上打挂。所有改动走分支 + PR。
+**不能推 `main`**——分支保护会直接拒绝（报 `protected branch` 或 `GH006`）。
+日常改动推 `dev` 就行，见下面「一次改动的流程」。
+
+`main` 一有提交就自动构建并部署到线上，所以必须由维护者把关。
 
 ## 第一次配置
 
@@ -34,7 +36,28 @@ Host github.com
   User git
 ```
 
-## 一次改动的标准流程
+## 一次改动的流程
+
+### 最省事：推到 dev（推荐）
+
+```bash
+git switch main
+git pull
+git switch dev         # 第一次会自动跟踪 origin/dev
+
+# 改代码……
+
+npm run build
+git add -A
+git commit -m "改了什么、为什么"
+git push origin dev
+```
+
+推上去会自动开一个 PR 到 main，CI 自动跑。**你不用管 PR**，维护者审完合并。
+
+`dev` 不受保护、不部署，推坏了不影响线上。**唯一不能推的是 `main`。**
+
+### 标准：自己的分支 + PR
 
 ```bash
 git switch main
@@ -43,15 +66,25 @@ git switch -c fix/一句话说明
 
 # 改代码……
 
-npm run build          # 必须过，这一步和 CI 跑的是同一件事
+npm run build          # 必须过，和 CI 跑的是同一件事
 git add -A
 git commit -m "改了什么、为什么"
 git push -u origin fix/一句话说明
-gh pr create --fill    # 或去网页开 PR
+gh pr create --fill
 ```
 
 PR 上会自动跑 CI（`npm ci` → lint → build → 敏感文件检查）。
 **CI 红了我不会合**，先在本地复现修掉。
+
+### 传不上去时对照报错
+
+| 报错关键字 | 原因 | 处理 |
+| --- | --- | --- |
+| `protected branch` / `GH006` | 推的是 `main` | 改推 `dev` |
+| `Support for password authentication was removed` | 拿账号密码当凭据 | `gh auth login`，或用 Personal Access Token 当密码 |
+| `Permission to ... denied` | 登上了别的 GitHub 账号 | `gh auth status` 核对，`gh auth switch` 换回来 |
+| `Could not resolve host` / 连接超时 / 443 | 网络到 GitHub 不通 | 改走 SSH over 443，见「第一次配置」 |
+| `non-fast-forward` / `rejected` | 本地落后远端 | `git pull --rebase` 后再推 |
 
 ## 提交前自查
 

@@ -1,0 +1,39 @@
+name: dev-pr
+
+on:
+  push:
+    branches:
+      - dev
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  ensure-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Open PR from dev if none exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ahead=$(git rev-list --count origin/dev --not origin/main)
+          if [ "$ahead" = "0" ]; then
+            echo "dev 与 main 无差异，跳过"
+            exit 0
+          fi
+          count=$(gh pr list --head dev --base main --state open --json number --jq 'length')
+          if [ "$count" = "0" ]; then
+            gh pr create \
+              --head dev \
+              --base main \
+              --title "dev: 待合并改动" \
+              --body "由 dev 分支推送自动发起。CI 通过后由维护者审阅合并。合并前请勿删除 dev。"
+          else
+            echo "已有开启中的 PR，提交会自动追加到该 PR"
+          fi
