@@ -1,20 +1,15 @@
 import * as THREE from 'three'
-import { Brush, Evaluator, SUBTRACTION } from 'three-bvh-csg'
 
 export type InkstoneShape = '随形' | '长方' | '椭圆' | '圆形' | '双池'
 export type InkstonePattern = 'lotus' | 'cloud' | 'wave' | 'meander'
 
 // 尺寸参照 2026-11-29 实拍：洮砚长边 20~25cm、厚 4~5cm，约 1:5。
-// 原 0.24 对 2.6 的长边是 1:11，薄了近一半——照片里原石侧面比这厚得多。
 export const THICKNESS = 0.44
 export const BODY_TOP = 0.025
 // 池深与厚度解耦：真砚池深约 1.5cm，占长边 1:16。
-// 之前用 -THICKNESS + 0.035 让池底几乎贴到砚底，加厚后会把砚池挖穿。
 export const POOL_DEPTH = 0.16
+// 兼容旧引用：砚池现在长在砚身几何里，不再单独铺一块底面
 export const POOL_FLOOR = BODY_TOP - POOL_DEPTH
-const GROOVE_WIDTH = 0.022
-const GROOVE_HEIGHT = 0.034
-const evaluator = new Evaluator()
 
 function roundedRect(
   width: number,
@@ -108,12 +103,10 @@ export function createShape(shape: InkstoneShape) {
 
   return {
     outer: freeform(1),
-    pools: [freeform(0.62)],
+    // 池不能取到 0.62：随形砚的砚堂就剩不下什么了，整方砚会变成一个浅盘。
+    // 0.5 让砚堂留出约四分之一的面积，才像「相石而作」的随形砚。
+    pools: [freeform(0.5)],
   }
-}
-
-function reverseShape(shape: THREE.Shape) {
-  return new THREE.Shape(shape.getPoints(64).reverse())
 }
 
 export function patternPolylines(
@@ -123,6 +116,7 @@ export function patternPolylines(
   const { outer } = createShape(shape)
   const lines: THREE.Vector2[][] = []
 
+  // 砚堂外圈的两道边线：真实砚台都有「砚唇」与「砚堂」的分界
   for (const scale of [0.86, 0.79]) {
     const ring = outer.getPoints(48).map((point) => point.clone().multiplyScalar(scale))
     ring.push(ring[0].clone())
@@ -231,120 +225,432 @@ export function patternPolylines(
   return lines
 }
 
-function mergeBoxes(geometries: THREE.BufferGeometry[]) {
-  let vertexCount = 0
-  let indexCount = 0
-  for (const geometry of geometries) {
-    vertexCount += geometry.attributes.position.count
-    indexCount += geometry.index?.count ?? 0
-  }
-
-  const positions = new Float32Array(vertexCount * 3)
-  const normals = new Float32Array(vertexCount * 3)
-  const uvs = new Float32Array(vertexCount * 2)
-  const indices = new Uint32Array(indexCount)
-  let vertexOffset = 0
-  let indexOffset = 0
-  let vertexBase = 0
-
-  for (const geometry of geometries) {
-    const position = geometry.getAttribute('position') as THREE.BufferAttribute
-    const normal = geometry.getAttribute('normal') as THREE.BufferAttribute
-    const uv = geometry.getAttribute('uv') as THREE.BufferAttribute
-    positions.set(position.array as Float32Array, vertexOffset * 3)
-    normals.set(normal.array as Float32Array, vertexOffset * 3)
-    uvs.set(uv.array as Float32Array, vertexOffset * 2)
-    if (geometry.index) {
-      for (let i = 0; i < geometry.index.count; i += 1) {
-        indices[indexOffset + i] = geometry.index.getX(i) + vertexBase
-      }
-      indexOffset += geometry.index.count
-    }
-    vertexOffset += position.count
-    vertexBase += position.count
-  }
-
-  const merged = new THREE.BufferGeometry()
-  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3))
-  merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
-  merged.setIndex(new THREE.BufferAttribute(indices, 1))
-  return merged
+// —— 基础几何工具 ——
+function smoothstep(edge0: number, edge1: number, x: number) {
+  if (edge0 === edge1) return x < edge0 ? 0 : 1
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)))
+  return t * t * (3 - 2 * t)
 }
 
-function createGrooveGeometry(lines: THREE.Vector2[][]) {
-  const boxes: THREE.BufferGeometry[] = []
-  const centerY = BODY_TOP + 0.002 - GROOVE_HEIGHT / 2
+function pointSegmentDistance(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+) {
+  const dx = bx - ax
+  const dy = by - ay
+  const len2 = dx * dx + dy * dy
+  let t = len2 > 1e-12 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0
+  t = t < 0 ? 0 : t > 1 ? 1 : t
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+}
 
+// 有符号距离：点在多边形内为正（到边界距离），在外为负
+function polygonSignedDistance(
+  polygon: THREE.Vector2[],
+  px: number,
+  py: number,
+) {
+  let inside = false
+  let nearest = Infinity
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const xi = polygon[i].x
+    const yi = polygon[i].y
+    const xj = polygon[j].x
+    const yj = polygon[j].y
+    if ((yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) {
+      inside = !inside
+    }
+    const distance = pointSegmentDistance(px, py, xi, yi, xj, yj)
+    if (distance < nearest) nearest = distance
+  }
+  return inside ? nearest : -nearest
+}
+
+// 从原点沿 angle 打一条射线，求与多边形边界的交点距离。
+// 砚台轮廓都是绕原点的星形，所以这个半径是单值的。
+function outlineRadius(polygon: THREE.Vector2[], angle: number) {
+  const dx = Math.cos(angle)
+  const dy = Math.sin(angle)
+  let best = 0
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const x1 = polygon[j].x
+    const y1 = polygon[j].y
+    const x2 = polygon[i].x
+    const y2 = polygon[i].y
+    const ex = x2 - x1
+    const ey = y2 - y1
+    const denominator = dx * ey - dy * ex
+    if (Math.abs(denominator) < 1e-9) continue
+    const t = (x1 * ey - y1 * ex) / denominator
+    const s = (x1 * dy - y1 * dx) / denominator
+    if (t > 0 && s >= -1e-6 && s <= 1 + 1e-6 && t > best) best = t
+  }
+  return best
+}
+
+// —— 砚身：一次生成整个实体，而不是「挤出 + 减槽」——
+//
+// 之前的做法是 ExtrudeGeometry 把 2D 轮廓拉出厚度、加倒角，再用 CSG 减掉
+// 纹样方盒。结果只能得到「圆角托盘 + 一个平底方孔」，因为挤出这条路径
+// 天生没有余地在顶面上做起伏。
+//
+// 实拍里真砚台是这样：砚堂是缓凹曲面，砚池是斜壁漏斗，砚沿内高外低、
+// 边缘被磨圆，侧面收分（底比顶小一圈）。这些都是高度场能表达、
+// 挤出表达不了的。所以改成极坐标高度场：顶面按半径函数沉降，
+// 侧壁单独一圈环带收分，底面微凹。
+const RIM_DROP = 0.022 // 砚沿比砚堂高出的落差（真砚约 2~4mm）
+const EDGE_ROUND = 0.018 // 边缘磨圆的下沉量
+const GROOVE_DEPTH = 0.03 // 纹样刻痕深度
+const GROOVE_HALF = 0.02 // 刻痕半宽
+const SIDE_TAPER = 0.075 // 侧壁收分比例
+
+type GrooveSegment = {
+  ax: number
+  ay: number
+  bx: number
+  by: number
+  minX: number
+  minY: number
+  maxX: number
+  maxY: number
+}
+
+export function createGroovedBody(
+  shape: InkstoneShape,
+  pattern: InkstonePattern,
+) {
+  const parts = createShape(shape)
+  const outline = parts.outer.getPoints(256)
+  const pools = parts.pools.map((pool) => pool.getPoints(96))
+  const lines = patternPolylines(shape, pattern)
+
+  // 把几何归到原点，UV 用包围盒归一化
+  let minX = Infinity
+  let maxX = -Infinity
+  let minY = Infinity
+  let maxY = -Infinity
+  for (const point of outline) {
+    if (point.x < minX) minX = point.x
+    if (point.x > maxX) maxX = point.x
+    if (point.y < minY) minY = point.y
+    if (point.y > maxY) maxY = point.y
+  }
+  const cx = (minX + maxX) / 2
+  const cy = (minY + maxY) / 2
+
+  const localOutline = outline.map(
+    (point) => new THREE.Vector2(point.x - cx, point.y - cy),
+  )
+  const localPools = pools.map((polygon) =>
+    polygon.map((point) => new THREE.Vector2(point.x - cx, point.y - cy)),
+  )
+
+  // 砚池的斜壁宽度按池子短轴缩放：小池用 0.05 的壁宽会变成漏斗
+  const poolWalls = localPools.map((polygon) => {
+    let px = Infinity
+    let qx = -Infinity
+    let py = Infinity
+    let qy = -Infinity
+    for (const point of polygon) {
+      if (point.x < px) px = point.x
+      if (point.x > qx) qx = point.x
+      if (point.y < py) py = point.y
+      if (point.y > qy) qy = point.y
+    }
+    const shortAxis = Math.min(qx - px, qy - py)
+    return Math.max(0.012, Math.min(0.05, shortAxis * 0.22))
+  })
+
+  // 纹样线段展平成一维数组 + 包围盒，逐顶点做快速剔除
+  const grooveSegments: GrooveSegment[] = []
   for (const line of lines) {
     for (let i = 0; i < line.length - 1; i += 1) {
-      const from = line[i]
-      const to = line[i + 1]
-      const fromX = from.x
-      const fromZ = -from.y
-      const toX = to.x
-      const toZ = -to.y
-      const dx = toX - fromX
-      const dz = toZ - fromZ
-      const length = Math.hypot(dx, dz)
-      if (length < 0.002) continue
-
-      const box = new THREE.BoxGeometry(
-        length + GROOVE_WIDTH,
-        GROOVE_HEIGHT,
-        GROOVE_WIDTH,
-      )
-      const matrix = new THREE.Matrix4()
-      matrix.makeRotationY(Math.atan2(-dz, dx))
-      matrix.setPosition((fromX + toX) / 2, centerY, (fromZ + toZ) / 2)
-      box.applyMatrix4(matrix)
-      boxes.push(box)
+      const ax = line[i].x - cx
+      const ay = line[i].y - cy
+      const bx = line[i + 1].x - cx
+      const by = line[i + 1].y - cy
+      if (Math.hypot(bx - ax, by - ay) < 0.0015) continue
+      grooveSegments.push({
+        ax,
+        ay,
+        bx,
+        by,
+        minX: Math.min(ax, bx),
+        minY: Math.min(ay, by),
+        maxX: Math.max(ax, bx),
+        maxY: Math.max(ay, by),
+      })
     }
   }
 
-  if (boxes.length === 0) return null
-  const merged = mergeBoxes(boxes)
-  for (const box of boxes) box.dispose()
-  return merged
-}
+  const RADIAL = 256
+  const TOP_RINGS = 72
+  const SIDE_RINGS = 7
+  const BOTTOM_RINGS = 4
 
-// 砚身：砚边 + 砚壁 + 砚池凹陷（不含纹样刻槽）
-export function createRimBody(shape: InkstoneShape) {
-  const parts = createShape(shape)
-  parts.outer.holes = parts.pools.map(reverseShape)
+  const radiusTable = new Float32Array(RADIAL)
+  for (let i = 0; i < RADIAL; i += 1) {
+    radiusTable[i] = outlineRadius(localOutline, (i / RADIAL) * Math.PI * 2)
+  }
 
-  const body = new THREE.ExtrudeGeometry(parts.outer, {
-    depth: THICKNESS,
-    bevelEnabled: true,
-    bevelSegments: 4,
-    bevelSize: 0.035,
-    bevelThickness: 0.025,
-    curveSegments: 48,
-  })
-  body.rotateX(-Math.PI / 2)
-  body.translate(0, -THICKNESS, 0)
-  body.computeVertexNormals()
-  return body
-}
+  function surfaceHeight(x: number, y: number, edgeRadius: number) {
+    const u =
+      edgeRadius > 1e-6 ? Math.min(1, Math.hypot(x, y) / edgeRadius) : 0
+    // 砚沿是四周一圈窄边，砚堂是平的。
+    // 之前让整个内圈按半径下沉，做出来是个「碗」，一眼看像浅盘不像砚：
+    // 真砚堂几乎不凹，落差全集中在最外约一成宽度的砚沿上。
+    // 砚沿平顶留在 u=0.94~0.975 之间，太窄会塌成一条尖棱。
+    let height = BODY_TOP - smoothstep(0.94, 0.86, u) * RIM_DROP
+    // 边缘磨圆：最外 2.5% 处开始收
+    height -= smoothstep(0.975, 1, u) * EDGE_ROUND
 
-// 雕刻台砚身：圆角矩形砚边（边框），中央挖出雕刻面大小的开口，让雕刻面完全暴露可交互
-export function createCarveBody(planeWidth: number, planeHeight: number) {
-  const outer = roundedRect(planeWidth + 0.24, planeHeight + 0.24, 0.16)
-  const opening = roundedRect(planeWidth, planeHeight, 0.08)
-  outer.holes = [reverseShape(opening)]
+    // 砚池：按到池边的距离给斜壁，越往里越深
+    let poolDepth = 0
+    for (let i = 0; i < localPools.length; i += 1) {
+      const distance = polygonSignedDistance(localPools[i], x, y)
+      if (distance <= 0) continue
+      const depth =
+        POOL_DEPTH * smoothstep(0, poolWalls[i], Math.min(distance, poolWalls[i] * 2))
+      if (depth > poolDepth) poolDepth = depth
+    }
+    if (poolDepth > 0) return height - poolDepth
 
-  const body = new THREE.ExtrudeGeometry(outer, {
-    depth: THICKNESS,
-    bevelEnabled: true,
-    bevelSegments: 4,
-    bevelSize: 0.05,
-    bevelThickness: 0.035,
-    curveSegments: 48,
-  })
-  body.rotateX(-Math.PI / 2)
-  body.translate(0, -THICKNESS, 0)
-  body.computeVertexNormals()
-  return body
+    // 砚堂纹样：池外才刻，池底不该有刻线
+    let groove = 0
+    for (const segment of grooveSegments) {
+      if (
+        x < segment.minX - GROOVE_HALF ||
+        x > segment.maxX + GROOVE_HALF ||
+        y < segment.minY - GROOVE_HALF ||
+        y > segment.maxY + GROOVE_HALF
+      ) {
+        continue
+      }
+      const distance = pointSegmentDistance(
+        x,
+        y,
+        segment.ax,
+        segment.ay,
+        segment.bx,
+        segment.by,
+      )
+      if (distance < GROOVE_HALF) {
+        const strength = 1 - distance / GROOVE_HALF
+        if (strength > groove) groove = strength
+      }
+    }
+    // 平方一下让刻痕断面接近圆弧，而不是 V 形硬边
+    return height - groove * groove * GROOVE_DEPTH
+  }
+
+  const positions: number[] = []
+  const uvs: number[] = []
+  const indices: number[] = []
+
+  function pushVertex(x: number, y: number, z: number, u: number, v: number) {
+    positions.push(x, y, z)
+    uvs.push(u, v)
+  }
+
+  // 顶面 / 底面用平面投影 UV，且保持「世界尺度」：
+  // 若把 UV 归一化到 0~1，一张 1k 扫描只铺满整方砚台，纹理被放大两三倍，
+  // 细粒板岩会变成大理石那样的大块条纹。这里让 1 世界单位 = 1 UV，
+  // 与贴图 repeat 配合后密度才和原 ExtrudeGeometry 版本一致。
+  const planeU = (x: number) => x
+  const planeV = (y: number) => y
+
+  // 顶面：中心 + TOP_RINGS 圈，半径按轮廓半径缩放
+  pushVertex(0, surfaceHeight(0, 0, 1), 0, 0.5, 0.5)
+  for (let ring = 1; ring <= TOP_RINGS; ring += 1) {
+    const t = ring / TOP_RINGS
+    for (let k = 0; k < RADIAL; k += 1) {
+      const angle = (k / RADIAL) * Math.PI * 2
+      const edge = radiusTable[k]
+      const radius = edge * t
+      const x = Math.cos(angle) * radius
+      const y = Math.sin(angle) * radius
+      pushVertex(
+        x,
+        surfaceHeight(x, y, edge),
+        -y,
+        planeU(x),
+        planeV(y),
+      )
+    }
+  }
+
+  // 侧壁：从顶沿下到砚底，半径收分。
+  // UV 必须换成柱面展开——平面投影打在侧壁上会把贴图沿竖直方向拉成条纹，
+  // 而侧壁法线是水平的，纹理会整片糊掉。
+  const sideStartY = BODY_TOP - EDGE_ROUND
+  const sideEndY = -THICKNESS + 0.035
+  let perimeter = 0
+  for (let k = 0; k < RADIAL; k += 1) {
+    const a0 = radiusTable[k]
+    const a1 = radiusTable[(k + 1) % RADIAL]
+    perimeter += ((a0 + a1) / 2) * ((Math.PI * 2) / RADIAL)
+  }
+  const sideBase = positions.length / 3
+  for (let ring = 1; ring <= SIDE_RINGS; ring += 1) {
+    const f = ring / SIDE_RINGS
+    const radiusScale = 1 - SIDE_TAPER * smoothstep(0, 1, f)
+    const y = sideStartY + (sideEndY - sideStartY) * smoothstep(0, 1, f)
+    for (let k = 0; k < RADIAL; k += 1) {
+      const angle = (k / RADIAL) * Math.PI * 2
+      const radius = radiusTable[k] * radiusScale
+      pushVertex(
+        Math.cos(angle) * radius,
+        y,
+        -Math.sin(angle) * radius,
+        (k / RADIAL) * perimeter,
+        y,
+      )
+    }
+  }
+
+  // 底面：从侧壁底收到中心，中间略高（真砚底微凹，靠边缘落地）
+  const bottomBase = positions.length / 3
+  for (let ring = 1; ring <= BOTTOM_RINGS; ring += 1) {
+    const f = ring / BOTTOM_RINGS
+    const radiusScale = (1 - SIDE_TAPER) * (1 - smoothstep(0, 1, f))
+    const y = -THICKNESS + 0.008 * (1 - smoothstep(0, 1, f))
+    for (let k = 0; k < RADIAL; k += 1) {
+      const angle = (k / RADIAL) * Math.PI * 2
+      const radius = radiusTable[k] * radiusScale
+      const x = Math.cos(angle) * radius
+      const sy = Math.sin(angle) * radius
+      pushVertex(x, y, -sy, planeU(x), planeV(sy))
+    }
+  }
+  const bottomCenter = positions.length / 3
+  pushVertex(0, -THICKNESS, 0, 0.5, 0.5)
+
+  // —— 缝合 ——
+  // 统一绕序：从外部看逆时针。顶面扇与环朝 +y，侧壁朝外，底面朝 -y。
+  // 顶面中心扇
+  for (let k = 0; k < RADIAL; k += 1) {
+    indices.push(0, 1 + k, 1 + ((k + 1) % RADIAL))
+  }
+  // 顶面环环相接
+  for (let ring = 1; ring < TOP_RINGS; ring += 1) {
+    const inner = 1 + (ring - 1) * RADIAL
+    const outer = 1 + ring * RADIAL
+    for (let k = 0; k < RADIAL; k += 1) {
+      const next = (k + 1) % RADIAL
+      indices.push(
+        inner + k,
+        outer + k,
+        outer + next,
+        inner + k,
+        outer + next,
+        inner + next,
+      )
+    }
+  }
+  // 顶面最外圈 → 侧壁第一圈
+  for (let k = 0; k < RADIAL; k += 1) {
+    const next = (k + 1) % RADIAL
+    const topOuter = 1 + (TOP_RINGS - 1) * RADIAL
+    indices.push(
+      topOuter + k,
+      sideBase + k,
+      sideBase + next,
+      topOuter + k,
+      sideBase + next,
+      topOuter + next,
+    )
+  }
+  // 侧壁逐环：朝外，绕序与顶面相反（从上看是顺时针）
+  for (let ring = 1; ring < SIDE_RINGS; ring += 1) {
+    const upper = sideBase + (ring - 1) * RADIAL
+    const lower = sideBase + ring * RADIAL
+    for (let k = 0; k < RADIAL; k += 1) {
+      const next = (k + 1) % RADIAL
+      indices.push(
+        upper + k,
+        lower + k,
+        lower + next,
+        upper + k,
+        lower + next,
+        upper + next,
+      )
+    }
+  }
+  // 侧壁最后一圈 → 底面第一圈
+  for (let k = 0; k < RADIAL; k += 1) {
+    const next = (k + 1) % RADIAL
+    const sideLast = sideBase + (SIDE_RINGS - 1) * RADIAL
+    indices.push(
+      sideLast + k,
+      bottomBase + k,
+      bottomBase + next,
+      sideLast + k,
+      bottomBase + next,
+      sideLast + next,
+    )
+  }
+  // 底面逐环：朝 -y
+  for (let ring = 1; ring < BOTTOM_RINGS; ring += 1) {
+    const outer = bottomBase + (ring - 1) * RADIAL
+    const inner = bottomBase + ring * RADIAL
+    for (let k = 0; k < RADIAL; k += 1) {
+      const next = (k + 1) % RADIAL
+      indices.push(
+        outer + k,
+        inner + k,
+        inner + next,
+        outer + k,
+        inner + next,
+        outer + next,
+      )
+    }
+  }
+  // 底面最内圈 → 中心
+  {
+    const innerRing = bottomBase + (BOTTOM_RINGS - 1) * RADIAL
+    for (let k = 0; k < RADIAL; k += 1) {
+      indices.push(
+        innerRing + k,
+        bottomCenter,
+        innerRing + ((k + 1) % RADIAL),
+      )
+    }
+  }
+
+  const geometry = new THREE.BufferGeometry()
+  geometry.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute(positions, 3),
+  )
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
+  geometry.setIndex(indices)
+  geometry.computeVertexNormals()
+
+  // 绕序自检：顶面法线必须朝上。整体反向时统一翻转索引，
+  // 免得每处手工推导一边向，改一次半径就得重推一次。
+  const normal = geometry.getAttribute('normal')
+  let upward = 0
+  const sample = Math.min(200, normal.count)
+  for (let i = 0; i < sample; i += 1) upward += normal.getY(i)
+  if (upward < 0) {
+    const index = geometry.getIndex()
+    if (index) {
+      const array = index.array as Uint16Array | Uint32Array
+      for (let i = 0; i < array.length; i += 3) {
+        const swap = array[i + 1]
+        array[i + 1] = array[i + 2]
+        array[i + 2] = swap
+      }
+      index.needsUpdate = true
+      geometry.computeVertexNormals()
+    }
+  }
+
+  return geometry
 }
 
 // —— 原石随形几何：每块洮河石都有天然不规则的随形外缘（相石而作）——
@@ -587,28 +893,5 @@ export function createRawStoneCarvePlane(
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
   geometry.setIndex(indices)
   geometry.computeVertexNormals()
-  return geometry
-}
-
-// 完整砚身：createRimBody 再减纹样刻槽
-export function createGroovedBody(
-  shape: InkstoneShape,
-  pattern: InkstonePattern,
-) {
-  const body = createRimBody(shape)
-
-  const grooves = createGrooveGeometry(patternPolylines(shape, pattern))
-  if (!grooves) return body
-
-  const bodyBrush = new Brush(body)
-  const grooveBrush = new Brush(grooves)
-  bodyBrush.updateMatrixWorld()
-  grooveBrush.updateMatrixWorld()
-
-  const result = evaluator.evaluate(bodyBrush, grooveBrush, SUBTRACTION)
-  const geometry = result.geometry
-  geometry.computeVertexNormals()
-  body.dispose()
-  grooves.dispose()
   return geometry
 }

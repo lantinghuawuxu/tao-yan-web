@@ -10,8 +10,6 @@ import * as THREE from 'three'
 import { asset } from '../lib/asset'
 import {
   createGroovedBody,
-  createShape,
-  POOL_FLOOR,
   THICKNESS,
   type InkstoneShape,
   type InkstonePattern,
@@ -29,59 +27,34 @@ function InkstoneModel({
 }) {
   const stonePBR = useGreenStoneTexture('green', 1.2)
   const normalScale = useMemo(() => new THREE.Vector2(0.6, 0.6), [])
-  const model = useMemo(() => {
-    const body = createGroovedBody(shape, pattern)
-    const parts = createShape(shape)
-    return {
-      body,
-      pools: parts.pools.map((pool) => new THREE.ShapeGeometry(pool)),
-    }
-  }, [shape, pattern])
+  const model = useMemo(() => createGroovedBody(shape, pattern), [shape, pattern])
 
   useEffect(() => {
     return () => {
-      model.body.dispose()
-      for (const pool of model.pools) pool.dispose()
+      model.dispose()
     }
   }, [model])
 
   return (
     // 砚底压在木座顶面(-0.24)：加厚后若仍按旧的 0.05 偏移，砚台会离座悬空
     <group position={[0, THICKNESS - 0.24, 0]} rotation={[0.12, -0.4, 0.02]}>
-      <mesh geometry={model.body} castShadow receiveShadow>
+      {/* 砚堂凹面、砚池斜壁、砚沿磨圆、侧壁收分都在同一张几何里，
+          不再单独铺一块池底平板——平板在池壁阴影里会读成「挖穿的黑洞」 */}
+      <mesh geometry={model} castShadow receiveShadow>
+        {/* 洮河石是哑光水云母板岩，不是抛光玉石：roughness 高了才压得住
+            砚堂凹面上的高光带，clearcoat 留一点点只为「石面有润感」 */}
         <meshPhysicalMaterial
           map={stonePBR.map}
           normalMap={stonePBR.normalMap}
           roughnessMap={stonePBR.roughnessMap}
           normalScale={normalScale}
           color="#ffffff"
-          roughness={0.32}
-          metalness={0.03}
-          clearcoat={0.4}
-          clearcoatRoughness={0.35}
+          roughness={0.62}
+          metalness={0.02}
+          clearcoat={0.08}
+          clearcoatRoughness={0.6}
         />
       </mesh>
-
-      {model.pools.map((pool, index) => (
-        <mesh
-          key={index}
-          geometry={pool}
-          position={[0, POOL_FLOOR, 0]}
-          rotation={[-Math.PI / 2, 0, 0]}
-          receiveShadow
-        >
-          {/* 池底用石料贴图而不是纯色：砚池本来就比砚面暗一档，
-              但纯色在池壁阴影里会读成「挖穿的黑洞」 */}
-          <meshPhysicalMaterial
-            map={stonePBR.map}
-            normalMap={stonePBR.normalMap}
-            color="#8a9a92"
-            roughness={0.92}
-            metalness={0}
-            side={THREE.DoubleSide}
-          />
-        </mesh>
-      ))}
 
       <RoundedBox
         args={[2.6, 0.18, 1.75]}
